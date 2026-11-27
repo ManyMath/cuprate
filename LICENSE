@@ -6,3 +6,8 @@ any distribution of a crate, as per the respective license's terms.
 
 All documentation, including the books in the `books/` directory, is licensed
 under the MIT license.
+
+`binaries/cuprated/src/blockchain/block_template/tx_selection.rs` is ported from
+P2Pool <https://github.com/SChernykh/p2pool>, Copyright (c) 2021-2026 SChernykh,
+and is licensed under GPL-3.0, a copy of which is in `LICENSE-GPL`. `cuprated`
+combines it with AGPL-3.0 code, as section 13 of both licenses allows.

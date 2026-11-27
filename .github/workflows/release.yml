@@ -78,6 +78,7 @@ jobs:
 
           # All archives have these files.
           cp LICENSE-AGPL target/release/LICENSE
+          cp LICENSE-GPL target/release/
           if [ "$RUNNER_OS" == "Windows" ]; then
               target/release/cuprated.exe --generate-config > target/release/Cuprated.toml
           else
@@ -99,20 +100,20 @@ jobs:
           if [ "$RUNNER_OS" == "Linux" ]; then
               cp binaries/cuprated/cuprated.service target/release/
               cd target/release
-              tar -czpf "$ARCHIVE/$ASSET" cuprated LICENSE Cuprated.toml cuprated.service
+              tar -czpf "$ARCHIVE/$ASSET" cuprated LICENSE LICENSE-GPL Cuprated.toml cuprated.service
           fi
 
           # Generate archives for macOS.
           if [ "$RUNNER_OS" == "macOS" ]; then
               cd target/release
-              tar -czpf "$ARCHIVE/$ASSET" cuprated LICENSE Cuprated.toml
+              tar -czpf "$ARCHIVE/$ASSET" cuprated LICENSE LICENSE-GPL Cuprated.toml
           fi
 
           # Generate archives for Windows.
           if [ "$RUNNER_OS" == "Windows" ]; then
               mv target/release/cuprated.exe target/release/
               cd target/release
-              powershell Compress-Archive -LiteralPath cuprated.exe, LICENSE, Cuprated.toml -DestinationPath "$ARCHIVE/$ASSET"
+              powershell Compress-Archive -LiteralPath cuprated.exe, LICENSE, LICENSE-GPL, Cuprated.toml -DestinationPath "$ARCHIVE/$ASSET"
           fi
 
       - name: Archive
@@ -188,8 +189,9 @@ jobs:
 
           # Generate archive for BSD.
           cp LICENSE-AGPL target/release/LICENSE
+          cp LICENSE-GPL target/release/
           target/release/cuprated --generate-config > target/release/Cuprated.toml
-          tar -czpf "$ARCHIVE/$ASSET" -C target/release cuprated LICENSE Cuprated.toml
+          tar -czpf "$ARCHIVE/$ASSET" -C target/release cuprated LICENSE LICENSE-GPL Cuprated.toml
 
           # Only sync the finished archive back to the runner.
           rm -rf target
@@ -257,9 +259,10 @@ jobs:
 
           # Generate archives for Linux.
           cp LICENSE-AGPL "$OUT/LICENSE"
+          cp LICENSE-GPL "$OUT"
           cp binaries/cuprated/cuprated.service "$OUT"
           mv Cuprated.toml "$OUT"
-          tar -czpf "$ARCHIVE/$ASSET" -C "$OUT" cuprated LICENSE Cuprated.toml cuprated.service
+          tar -czpf "$ARCHIVE/$ASSET" -C "$OUT" cuprated LICENSE LICENSE-GPL Cuprated.toml cuprated.service
 
       - name: Archive
         uses: actions/upload-artifact@v4

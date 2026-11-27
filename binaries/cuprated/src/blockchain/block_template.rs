@@ -10,6 +10,7 @@
 //! - Pool transactions are only checked for spent key images. One that a reorg or
 //!   `pop_blocks` invalidated stays in templates, which are then rejected, until it leaves the pool.
 //! - The parent is always the top block, so alternative chains cannot be extended.
+//! - Transactions are selected with p2pool's algorithm, see [`tx_selection`].
 //! - `expected_reward` is exactly what the miner transaction pays. Above the median
 //!   weight, monerod's is an estimate that ignores the miner transaction's own weight.
 use std::collections::HashSet;
@@ -46,7 +47,8 @@ use cuprate_types::{BlockTemplate, HardFork};
 
 use crate::txpool::read::{backlog, txs_for_block};
 
-const ACCEPT_THRESHOLD: u64 = 1;
+mod tx_selection;
+
 /// <https://github.com/monero-project/monero/blob/cc73fe71162d564ffda8e549b79a350bca53c454/src/cryptonote_basic/tx_extra.h#L35-L39>
 pub(crate) const TX_EXTRA_NONCE_MAX_COUNT: usize = 255;
 const TX_EXTRA_TAG_PUBKEY: u8 = 0x01;
@@ -93,6 +95,8 @@ pub(crate) async fn create_block_template(
         &context,
         blockchain_read,
         txpool_read,
+        miner_address,
+        extra_nonce,
         include_sensitive_txs,
     )
     .await?;
@@ -221,29 +225,6 @@ struct BlockTemplateFill {
     fee: u64,
 }
 
-/// accumulated state of the block being filled with txs
-#[derive(Debug)]
-struct BlockTemplateBuilder {
-    total_weight: usize,
-    fee: u64,
-    best_coinbase: u64,
-}
-
-impl BlockTemplateBuilder {
-    fn new(context: &ContextToVerifyBlock) -> Self {
-        Self {
-            total_weight: 0,
-            fee: 0,
-            best_coinbase: calculate_block_reward(
-                0,
-                context.median_weight_for_block_reward,
-                context.already_generated_coins,
-                context.current_hf,
-            ),
-        }
-    }
-}
-
 /// reads txs in pool and selects the ones to include in the next block
 ///
 /// returns the selected transaction hashes and the totals needed to construct the miner tx ([`BlockTemplateFill`])
@@ -253,6 +234,8 @@ async fn fill_block_template(
     context: &ContextToVerifyBlock,
     blockchain_read: &mut BlockchainReadHandle,
     txpool_read: &mut TxpoolReadHandle,
+    miner_address: &MoneroAddress,
+    extra_nonce: &[u8],
     include_sensitive_txs: bool,
 ) -> Result<BlockTemplateFill, Error> {
     let tx_entries = backlog(txpool_read).await?;
@@ -262,7 +245,13 @@ async fn fill_block_template(
         context.median_weight_for_block_reward,
         tx_entries.len()
     );
-    let selected = select_transactions(context, tx_entries, include_sensitive_txs);
+    // As in p2pool, the miner transaction's weight if it collected every fee in the pool.
+    let all_fees = tx_entries
+        .iter()
+        .fold(0, |fees, tx| tx.fee.saturating_add(fees));
+    let miner_tx_weight =
+        construct_miner_tx(context, miner_address, extra_nonce, 0, all_fees)?.weight();
+    let selected = select_transactions(context, tx_entries, include_sensitive_txs, miner_tx_weight);
 
     // The pool may have changed since the backlog was read, and it learns about new
     // blocks asynchronously, so leave out transactions that are gone or already spent.
@@ -298,14 +287,14 @@ async fn fill_block_template(
     Ok(fill)
 }
 
-/// selects the transactions of the next block from the pool's `tx_entries`, by weight and fee
+/// selects the transactions of the next block from the pool's `tx_entries`, with [`tx_selection`]
 ///
-/// Like monerod, this considers them by fee per weight, then by age,
-/// and leaves out stem transactions unless `include_sensitive_txs` is set.
+/// Like monerod, this leaves out stem transactions unless `include_sensitive_txs` is set.
 fn select_transactions(
     context: &ContextToVerifyBlock,
     mut tx_entries: Vec<TxEntry>,
     include_sensitive_txs: bool,
+    miner_tx_weight: usize,
 ) -> Vec<TransactionHash> {
     let median_weight = context.median_weight_for_block_reward;
     let max_total_weight = if context.current_hf >= HardFork::V5 {
@@ -317,73 +306,8 @@ fn select_transactions(
     if !include_sensitive_txs {
         tx_entries.retain(|tx| !tx.private);
     }
-    tx_entries.sort_unstable_by(|a, b| {
-        // `fee / weight` compared by cross-multiplication.
-        let a_rate = u128::from(a.fee) * u128::from(usize_to_u64(b.weight));
-        let b_rate = u128::from(b.fee) * u128::from(usize_to_u64(a.weight));
-        b_rate
-            .cmp(&a_rate)
-            .then_with(|| a.received_at.cmp(&b.received_at))
-            .then_with(|| a.id.cmp(&b.id))
-    });
 
-    let mut builder = BlockTemplateBuilder::new(context);
-    tx_entries
-        .iter()
-        .filter_map(|entry| consider_transaction(context, max_total_weight, entry, &mut builder))
-        .collect()
-}
-
-/// returns the transaction's hash if it should be added, `None` if it should be skipped
-/// The mutable totals are only updated if the transaction is added.
-///
-/// transactions are skipped if they
-/// - don't fit in the block weight limits, or
-/// - would decrease the coinbase reward
-#[instrument(level = "trace", ret, skip_all, fields(tx.weight = entry.weight, total_weight = builder.total_weight))]
-fn consider_transaction(
-    context: &ContextToVerifyBlock,
-    max_total_weight: usize,
-    entry: &TxEntry,
-    builder: &mut BlockTemplateBuilder,
-) -> Option<TransactionHash> {
-    // later TODO: check if pruned, continue if it is
-
-    if builder.total_weight + entry.weight > max_total_weight {
-        tracing::trace!("exceeds maximum block weight");
-        return None;
-    }
-
-    let coinbase = if context.current_hf >= HardFork::V5 {
-        let block_reward = calculate_block_reward(
-            builder.total_weight + entry.weight,
-            context.median_weight_for_block_reward,
-            context.already_generated_coins,
-            context.current_hf,
-        );
-        let coinbase = block_reward
-            .saturating_add(builder.fee)
-            .saturating_add(entry.fee);
-        if coinbase < builder.best_coinbase * ACCEPT_THRESHOLD {
-            tracing::trace!("would decrease coinbase");
-            return None;
-        }
-        Some(coinbase)
-    } else if builder.total_weight > context.median_weight_for_block_reward {
-        tracing::trace!("exceeds median block weight");
-        return None;
-    } else {
-        // TODO: coinbase isn't updated if hf < V5. this is also a minor bug in monerod as far as I've seen it
-        None
-    };
-
-    builder.total_weight += entry.weight;
-    builder.fee = builder.fee.saturating_add(entry.fee);
-    if let Some(coinbase) = coinbase {
-        builder.best_coinbase = coinbase;
-    }
-
-    Some(entry.id)
+    tx_selection::select_transactions(context, tx_entries, miner_tx_weight, max_total_weight)
 }
 
 /// The key images `tx` spends.
@@ -775,7 +699,16 @@ mod tests {
 
     /// The first byte of each transaction selected from `tx_entries`.
     fn selected(hf: HardFork, tx_entries: Vec<TxEntry>, include_sensitive_txs: bool) -> Vec<u8> {
-        select_transactions(&context(hf), tx_entries, include_sensitive_txs)
+        selected_in(&context(hf), tx_entries, include_sensitive_txs, 0)
+    }
+
+    fn selected_in(
+        context: &ContextToVerifyBlock,
+        tx_entries: Vec<TxEntry>,
+        include_sensitive_txs: bool,
+        miner_tx_weight: usize,
+    ) -> Vec<u8> {
+        select_transactions(context, tx_entries, include_sensitive_txs, miner_tx_weight)
             .into_iter()
             .map(|tx_hash| tx_hash[0])
             .collect()
@@ -792,9 +725,9 @@ mod tests {
     }
 
     #[test]
-    fn txs_are_considered_by_fee_rate_then_age_then_id() {
+    fn txs_are_considered_by_fee_rate_then_weight_then_age_then_id() {
         let tx_entries = vec![
-            entry(5, 2_000, 2_000, 9),
+            entry(5, 2_000, 2_000, 0),
             entry(4, 1_000, 1_000, 9),
             entry(3, 1_000, 1_000, 1),
             entry(2, 3_000, 9_000, 9),
@@ -849,6 +782,29 @@ mod tests {
         let mut paying = tx_entries;
         paying[2].fee = 1_000_000_000_000;
         assert_eq!(selected(HardFork::V16, paying, false), [1, 3]);
+    }
+
+    #[test]
+    fn selection_replaces_txs_when_that_pays_more() {
+        // Tail emission, 0.6 XMR.
+        let context = ContextToVerifyBlock {
+            already_generated_coins: u64::MAX,
+            ..context(HardFork::V16)
+        };
+        let tx_entries = vec![
+            entry(1, MEDIAN_WEIGHT - 10_000, 1_000_000_000_000_000, 0),
+            entry(2, 10_000, 1_000_000_000, 0),
+            // Pays less per byte, but more than 2 does for its penalty.
+            entry(3, 20_000, 1_900_000_000, 0),
+        ];
+
+        // monerod would stop at 1 and 2.
+        assert_eq!(selected_in(&context, tx_entries.clone(), false, 0), [1, 3]);
+
+        // The miner transaction counts towards the median, where 2 pays less than its penalty.
+        let tx_entries = vec![tx_entries[0], entry(2, 10_000, 1_000_000, 0)];
+        assert_eq!(selected_in(&context, tx_entries.clone(), false, 0), [1, 2]);
+        assert_eq!(selected_in(&context, tx_entries, false, 1_000), [1]);
     }
 
     #[test]
